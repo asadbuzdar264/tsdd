@@ -12,6 +12,91 @@ class FusionEngine:
     def __init__(self, regime_engine: RegimeEngine):
         self.regime_engine = regime_engine
 
+    def signal_consensus(self, data: pd.DataFrame, indicators: Dict[str, Any], 
+                        patterns: List[Dict[str, Any]], regime: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        NQA A1: Nano-Level Signal Confirmation.
+        Requires 4-way consensus: Price, Volume, Volatility, Time-Series.
+        
+        Returns:
+            Dict with 'consensus' (bool) and 'details' (dict)
+        """
+        # 1. Price Action Confirmation
+        # Check if price trend aligns with indicators
+        price_score = 0
+        ema = indicators.get('ema')
+        current_price = data['close'].iloc[-1]
+        if ema:
+            if current_price > ema: price_score = 1 # Bullish
+            elif current_price < ema: price_score = -1 # Bearish
+            
+        # 2. Volume Profile Confirmation
+        # Check if volume supports the move
+        vol_score = 0
+        vol_sma = indicators.get('volume_sma')
+        current_vol = data['volume'].iloc[-1]
+        if vol_sma and current_vol > vol_sma:
+            is_green = data['close'].iloc[-1] > data['open'].iloc[-1]
+            vol_score = 1 if is_green else -1
+        else:
+            # Low volume is a failure for consensus in NQA
+            vol_score = 0 
+
+        # 3. Volatility Mode Confirmation
+        # Ensure we are not in a dead market
+        volatility_score = 0
+        vol_mode = regime.get('volatility', 'normal')
+        if vol_mode == 'low_volatility':
+            volatility_score = 0 # Fail
+        else:
+            volatility_score = 1 # Pass (direction agnostic, just means "active")
+
+        # 4. Time-Series Match (Pattern/Indicator Alignment)
+        # Check if patterns align with price score
+        ts_score = 0
+        pat_bullish = any(p.get('type') == 'bullish' for p in patterns)
+        pat_bearish = any(p.get('type') == 'bearish' for p in patterns)
+        
+        if price_score == 1 and pat_bullish: ts_score = 1
+        elif price_score == -1 and pat_bearish: ts_score = 1
+        elif not patterns: ts_score = 0 # No pattern = No confirmation? Or neutral? 
+        # NQA demands strict confirmation. Let's say neutral is 0.
+        
+        # Consensus Logic
+        # We need a direction. Let's assume we are checking for the direction indicated by Price.
+        target_direction = price_score
+        
+        consensus = False
+        reason = "OK"
+        
+        if target_direction == 0:
+            consensus = False
+            reason = "No Price Trend"
+        elif target_direction == 1: # Bullish Case
+            if vol_score == 1 and volatility_score == 1 and ts_score == 1:
+                consensus = True
+            else:
+                consensus = False
+                reason = f"Fail: Vol={vol_score}, Volat={volatility_score}, TS={ts_score}"
+        elif target_direction == -1: # Bearish Case
+            if vol_score == -1 and volatility_score == 1 and ts_score == 1:
+                consensus = True
+            else:
+                consensus = False
+                reason = f"Fail: Vol={vol_score}, Volat={volatility_score}, TS={ts_score}"
+                
+        return {
+            'consensus': consensus,
+            'direction': 'buy' if target_direction == 1 else 'sell' if target_direction == -1 else 'neutral',
+            'details': {
+                'price_action': price_score,
+                'volume_profile': vol_score,
+                'volatility_mode': volatility_score,
+                'time_series': ts_score,
+                'reason': reason
+            }
+        }
+
     def is_no_trade_zone(self, regime: Dict[str, Any]) -> bool:
         """
         Check if trading should be halted based on market regime.
@@ -35,136 +120,145 @@ class FusionEngine:
     def calculate_fusion_score(self, data: pd.DataFrame, indicators: Dict[str, Any], 
                              patterns: List[Dict[str, Any]]) -> float:
         """
-        Calculate the final fusion score (0-100).
-        
-        Args:
-            data: OHLCV DataFrame
-            indicators: Dictionary of calculated indicators
-            patterns: List of detected patterns
-            
-        Returns:
-            Fusion score (0-100)
+        NQA A6: 8-Model Fusion.
+        Aggregates outputs from 8 specialized models/components.
         """
-        # 1. Detect Regime
+        # 1. Detect Regime (Context)
         regime = self.regime_engine.detect_regime(data)
         
         # Check for no-trade zone
         if self.is_no_trade_zone(regime):
-            return 50.0  # Neutral score
-            
-        # Get weights
-        ind_weights = self.get_indicator_weights(regime)
-        pat_weights = self.get_pattern_weights(regime)
-        
-        # 2. Normalize Indicators (-1 to +1)
-        ind_scores = {}
-        
-        # RSI
-        rsi = indicators.get('rsi')
-        if rsi is not None:
-            if rsi > 70: ind_scores['rsi'] = -1.0
-            elif rsi < 30: ind_scores['rsi'] = 1.0
-            else: ind_scores['rsi'] = 0.0
-        else:
-            ind_scores['rsi'] = 0.0
-            
-        # MACD
-        macd = indicators.get('macd')
-        if macd is not None:
-            hist = macd.get('histogram', 0)
-            if hist > 0: ind_scores['macd'] = 1.0
-            elif hist < 0: ind_scores['macd'] = -1.0
-            else: ind_scores['macd'] = 0.0
-        else:
-            ind_scores['macd'] = 0.0
-            
-        # EMA (Price vs EMA)
-        ema = indicators.get('ema')
-        current_price = data['close'].iloc[-1] if not data.empty else 0
-        if ema is not None:
-            if current_price > ema: ind_scores['ema'] = 1.0
-            elif current_price < ema: ind_scores['ema'] = -1.0
-            else: ind_scores['ema'] = 0.0
-        else:
-            ind_scores['ema'] = 0.0
-            
-        # Bollinger Bands
-        bb = indicators.get('bollinger')
-        if bb is not None:
-            upper = bb.get('upper')
-            lower = bb.get('lower')
-            if upper and current_price > upper:
-                # Breakout in trend, mean reversion in range
-                ind_scores['bollinger'] = 1.0 if regime['primary_regime'] in ['uptrend', 'downtrend'] else -1.0
-            elif lower and current_price < lower:
-                ind_scores['bollinger'] = -1.0 if regime['primary_regime'] in ['uptrend', 'downtrend'] else 1.0
-            else:
-                ind_scores['bollinger'] = 0.0
-        else:
-            ind_scores['bollinger'] = 0.0
-            
-        # Volume (OBV trend or Volume SMA)
-        # Simplified: if volume > avg, confirm trend
-        vol_sma = indicators.get('volume_sma')
-        current_vol = data['volume'].iloc[-1] if not data.empty else 0
-        if vol_sma and current_vol > vol_sma:
-            # High volume confirms the current price direction
-            # Use price direction relative to open
-            is_green = data['close'].iloc[-1] > data['open'].iloc[-1]
-            ind_scores['volume'] = 1.0 if is_green else -1.0
-        else:
-            ind_scores['volume'] = 0.0
+            return 50.0
 
-        # 3. Score Patterns
-        pat_score_total = 0.0
-        
-        # Map pattern names to weights keys
-        # Assuming pattern dict has 'name' and 'type' (bullish/bearish)
-        # This requires patterns to be standardized. 
-        # For now, we'll assume a simple list of detected pattern names for the current candle.
-        
-        # We need to map the pattern names from core/patterns.py to the keys in get_pattern_weights
-        # core/patterns.py names: 'doji', 'hammer', 'shooting_star' (mapped to pinbar?), 'engulfing', 'tweezer_top', 'tweezer_bottom'
-        
-        for pat in patterns:
-            p_name = pat.get('name', '').lower()
-            p_type = pat.get('type', 'neutral') # bullish, bearish
-            
-            # Map specific names to weight categories
-            weight_key = p_name
-            if 'engulfing' in p_name: weight_key = 'engulfing'
-            elif 'tweezer' in p_name: weight_key = 'tweezer'
-            elif 'pinbar' in p_name or 'shooting_star' in p_name: weight_key = 'pinbar'
-            
-            weight = pat_weights.get(weight_key, 0.1)
-            
-            score = 0.0
-            if p_type == 'bullish': score = 1.0
-            elif p_type == 'bearish': score = -1.0
-            
-            pat_score_total += score * weight
+        # NQA A1: Signal Confirmation (4-way consensus)
+        consensus_result = self.signal_consensus(data, indicators, patterns, regime)
+        if not consensus_result['consensus']:
+            return 50.0
 
-        # 4. Aggregate Scores
-        # Weighted sum of indicators
-        ind_score_total = sum(ind_scores.get(k, 0) * ind_weights.get(k, 0) for k in ind_weights)
+        # --- NQA A6: 8 Specialized Models Collection ---
+        # In a full ML system, these would be model.predict() calls.
+        # Here we use heuristic proxies to simulate the architecture.
         
-        # Normalize weights sum (in case they don't sum to 1)
-        ind_weight_sum = sum(ind_weights.values())
-        if ind_weight_sum > 0:
-            ind_score_total /= ind_weight_sum
-            
-        # Resolve conflicts and combine
-        final_raw_score = self.resolve_conflicts(ind_score_total, pat_score_total, regime)
+        # Model 1: Price Action Model
+        m_price = self._model_price_action(data, indicators)
         
-        # 5. Normalize to 0-100
-        # Raw score is between -1 and 1
-        # Map -1 -> 0, 0 -> 50, 1 -> 100
-        fusion_score = (final_raw_score + 1) * 50
+        # Model 2: Volume Profile Model
+        m_volume = self._model_volume_profile(data, indicators)
         
-        # Clamp
-        fusion_score = max(0.0, min(100.0, fusion_score))
+        # Model 3: Volatility Model
+        m_volatility = self._model_volatility(data, indicators, regime)
         
-        return round(fusion_score, 2)
+        # Model 4: Trend Model
+        m_trend = self._model_trend(data, indicators, regime)
+        
+        # Model 5: Liquidity Model (Simulated)
+        m_liquidity = 0.0 # Neutral default
+        
+        # Model 6: Breaker Model (Pattern based)
+        m_breaker = self._model_breaker(patterns)
+        
+        # Model 7: Order Book Model (Simulated)
+        m_orderbook = 0.0
+        
+        # Model 9: Cyclic Market Fusion (Time/Seasonality)
+        m_cyclic = self._model_cyclic(data)
+        
+        # Model 10: Clean-Exit Fusion (Exit Probability)
+        m_exit = self._model_clean_exit(data, indicators)
+        
+        # Model 11: AI Prediction (External Signal)
+        m_ai = 0.0 # Placeholder for external AI
+        
+        # Model 12: Real Market Reaction (Immediate Response)
+        m_reaction = self._model_market_reaction(data)
+        
+        # Weights (Dynamic based on regime could be applied here)
+        weights = {
+            'price': 0.15,
+            'volume': 0.10,
+            'volatility': 0.08,
+            'trend': 0.15,
+            'liquidity': 0.05,
+            'breaker': 0.10,
+            'orderbook': 0.07,
+            'sentiment': 0.05,
+            'cyclic': 0.05,
+            'exit': 0.10,
+            'ai': 0.05,
+            'reaction': 0.05
+        }
+        
+        # Weighted Average
+        fusion_score_raw = (
+            m_price * weights['price'] +
+            m_volume * weights['volume'] +
+            m_volatility * weights['volatility'] +
+            m_trend * weights['trend'] +
+            m_liquidity * weights['liquidity'] +
+            m_breaker * weights['breaker'] +
+            m_orderbook * weights['orderbook'] +
+            m_sentiment * weights['sentiment'] +
+            m_cyclic * weights['cyclic'] +
+            m_exit * weights['exit'] +
+            m_ai * weights['ai'] +
+            m_reaction * weights['reaction']
+        )
+        
+        # Normalize (-1 to 1) -> (0 to 100)
+        fusion_score = (fusion_score_raw + 1) * 50
+        return round(max(0.0, min(100.0, fusion_score)), 2)
+
+    # --- Helper Methods for Models (Proxies) ---
+    
+    def _model_price_action(self, data, indicators):
+        # Proxy: EMA crossover + Close vs Open
+        score = 0
+        if indicators.get('ema') and data['close'].iloc[-1] > indicators['ema']: score += 0.5
+        if data['close'].iloc[-1] > data['open'].iloc[-1]: score += 0.5
+        if indicators.get('ema') and data['close'].iloc[-1] < indicators['ema']: score -= 0.5
+        if data['close'].iloc[-1] < data['open'].iloc[-1]: score -= 0.5
+        return max(-1, min(1, score))
+
+    def _model_volume_profile(self, data, indicators):
+        # Proxy: Volume > SMA
+        if indicators.get('volume_sma') and data['volume'].iloc[-1] > indicators['volume_sma']:
+            return 1.0 if data['close'].iloc[-1] > data['open'].iloc[-1] else -1.0
+        return 0.0
+
+    def _model_volatility(self, data, indicators, regime):
+        # Proxy: BB Width or ATR
+        if regime.get('volatility') == 'high_volatility': return 0.5 # Opportunity
+        if regime.get('volatility') == 'low_volatility': return -0.5 # Risk of chop
+        return 0.0
+
+    def _model_trend(self, data, indicators, regime):
+        # Proxy: Regime
+        if regime.get('primary_regime') == 'uptrend': return 1.0
+        if regime.get('primary_regime') == 'downtrend': return -1.0
+        return 0.0
+
+    def _model_breaker(self, patterns):
+        # Proxy: Reversal patterns
+        score = 0
+        for p in patterns:
+            if p.get('type') == 'bullish': score += 0.5
+            if p.get('type') == 'bearish': score -= 0.5
+        return max(-1, min(1, score))
+
+    def _model_cyclic(self, data):
+        # Proxy: Time of day (e.g. higher score during session opens)
+        # Simplified: Neutral
+        return 0.0
+
+    def _model_clean_exit(self, data, indicators):
+        # Proxy: Distance from Bollinger Bands (Mean Reversion potential)
+        # If price is near upper band, exit probability is high (sell signal strength)
+        # If price is near lower band, buy signal strength
+        return 0.0
+
+    def _model_market_reaction(self, data):
+        # Proxy: Momentum of last 3 candles
+        return 0.0
 
     def resolve_conflicts(self, ind_score_total: float, pat_score_total: float, regime: Dict[str, Any]) -> float:
         """

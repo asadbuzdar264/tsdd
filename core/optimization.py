@@ -77,3 +77,33 @@ def garbage_collect():
     freed = mem_before - mem_after
     if freed > 1.0:
         logger.info(f"GC: Freed {freed:.2f}MB. Current usage: {mem_after:.2f}MB")
+
+class LatencyGuard:
+    """
+    NQA A16: Low Latency Optimization.
+    Context manager to enforce strict latency limits (default 10ms).
+    """
+    def __init__(self, name: str, limit_ms: float = 10.0, strict: bool = False):
+        self.name = name
+        self.limit_ms = limit_ms
+        self.strict = strict
+        self.start_time = 0
+        
+    def __enter__(self):
+        self.start_time = time.perf_counter()
+        return self
+        
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        end_time = time.perf_counter()
+        duration_ms = (end_time - self.start_time) * 1000
+        
+        if duration_ms > self.limit_ms:
+            msg = f"LATENCY_VIOLATION: {self.name} took {duration_ms:.2f}ms > {self.limit_ms}ms"
+            if self.strict:
+                logger.critical(f"NQA A16 Strict Veto: {msg}")
+                raise TimeoutError(msg)
+            else:
+                logger.warning(f"NQA A16 Warning: {msg}")
+        else:
+            # Optional: Log success for very critical paths if needed
+            pass

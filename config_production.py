@@ -18,9 +18,10 @@ class ProductionConfig:
     HEARTBEAT_INTERVAL = 60
     
     # --- Exchange ---
-    EXCHANGE_ID = "binance"
-    API_KEY = os.getenv("BINANCE_API_KEY")
-    API_SECRET = os.getenv("BINANCE_API_SECRET")
+    EXCHANGE_ID = os.getenv("EXCHANGE_ID", "binance") # Default to binance
+    API_KEY = os.getenv("EXCHANGE_API_KEY") or os.getenv("BINANCE_API_KEY")
+    API_SECRET = os.getenv("EXCHANGE_API_SECRET") or os.getenv("BINANCE_API_SECRET")
+    API_PASSPHRASE = os.getenv("EXCHANGE_API_PASSPHRASE") # Required for KuCoin
     SANDBOX_MODE = os.getenv("SANDBOX_MODE", "False").lower() == "true"
     
     # --- Trading ---

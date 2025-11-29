@@ -11,6 +11,10 @@ import os
 import json
 from datetime import datetime
 from typing import Dict, Optional
+from dotenv import load_dotenv
+
+# Load Env Vars
+load_dotenv()
 
 # Lazy imports
 from core.optimization import LazyLoader, memory_monitored, garbage_collect
@@ -30,6 +34,7 @@ from engine.risk import RiskEngine
 from enterprise.features import get_scb, get_position_sizer, get_tce
 from execution.idempotency import get_idempotency_manager
 from exchange.rate_limiter import get_rate_limit_manager
+from exchange.connector import ExchangeConnector
 from core.audit_logger import get_audit_logger
 
 # New V3 Components
@@ -88,19 +93,8 @@ class AutoPilot:
 
     def _init_components(self):
         """Initialize all subsystems."""
-        # 1. Exchange (Lazy)
-        api_key = os.getenv('BINANCE_API_KEY')
-        api_secret = os.getenv('BINANCE_API_SECRET')
-        if api_key and api_secret:
-            self.exchange = ccxt.binance({
-                'apiKey': api_key,
-                'secret': api_secret,
-                'enableRateLimit': True,
-            })
-            self.exchange.set_sandbox_mode(True) # Default to sandbox for safety
-        else:
-            self.exchange = None
-            logger.warning("No API keys found. Exchange not initialized.")
+        # 1. Exchange (Abstracted via Connector)
+        self.exchange = ExchangeConnector()
 
         # 2. Analysis
         self.ts = TimeSeries(self.symbol)
@@ -128,7 +122,7 @@ class AutoPilot:
         self.notifier = NotificationManager()
         self.notifier.start()
         
-        self.healer = SelfHealingSystem(self)
+        self.shs = SelfHealingSystem(self)
         self.guards = SafetyGuards(self.config.get('safety', {}))
         
         # State
@@ -141,23 +135,50 @@ class AutoPilot:
         signal.signal(signal.SIGTERM, self.stop)
 
     def startup_check(self) -> bool:
-        """Self-test before starting loop."""
-        logger.info("Performing startup checks...")
-        try:
-            if not self.healer.check_internet():
-                logger.critical("No internet connection.")
-                return False
-            
-            if not self.exchange:
-                logger.critical("Exchange not configured.")
-                return False
-                
-            logger.info("Startup checks passed.")
-            self.notifier.send(NotificationType.INFO, "System Started", "AutoPilot is now online.")
-            return True
-        except Exception as e:
-            logger.critical(f"Startup failed: {e}")
+        """
+        Perform pre-flight checks.
+        """
+        logger.info("Performing Startup Checks...")
+        
+        # 1. Check Internet
+        if not self.shs.check_internet():
+            logger.critical("Startup Failed: No Internet Connection.")
             return False
+            
+        # 2. Check Exchange
+        if not self.exchange or not self.exchange.client:
+            logger.critical("Startup Failed: Exchange Client not initialized.")
+            return False
+            
+        # 3. Initialize Engines
+        try:
+            from engine.fusion import FusionEngine
+            from core.regime import RegimeEngine
+            from engine.decision_engine import DecisionEngine
+            
+            self.fusion_engine = FusionEngine(RegimeEngine())
+            self.decision_engine = DecisionEngine(self.config)
+        except Exception as e:
+            logger.critical(f"Startup Failed: Engine Init Error: {e}")
+            return False
+            
+        # 4. NQA Final Assertion (A20)
+        from core.nqa_assertion import FinalAssertion
+        if not FinalAssertion.run_checks(self):
+            logger.critical("Startup Failed: NQA Final Assertion Failed.")
+            return False
+            
+        # 5. System Health Check (A2 Refinement)
+        health_status = self.shs.validate_module_health()
+        if health_status == "CRITICAL":
+            logger.critical("Startup Failed: System Health CRITICAL.")
+            return False
+        elif health_status == "DEGRADED":
+            logger.warning("Startup Proceeding in DEGRADED mode.")
+            
+        logger.info("Startup Checks Passed. Systems Green.")
+        logger.info("Startup Checks Passed. Systems Green.")
+        return True
 
     def stop(self, signum=None, frame=None):
         """Graceful shutdown."""
@@ -169,7 +190,6 @@ class AutoPilot:
             self.notifier.stop()
         sys.exit(0)
 
-    @memory_monitored
     def run_loop(self):
         """Main autonomous loop."""
         if not self.startup_check():
@@ -182,6 +202,15 @@ class AutoPilot:
             try:
                 self._heartbeat()
                 
+                # 0. Health Check (A2)
+                if time.time() - self.last_heartbeat > self.config.get('HEARTBEAT_INTERVAL', 60):
+                    self.last_heartbeat = time.time()
+                    # Periodic Health Check
+                    if self.shs.validate_module_health() == "CRITICAL":
+                        logger.critical("CRITICAL HEALTH FAILURE. Initiating Shutdown.")
+                        self.stop()
+                        break
+
                 # 1. Check Market Status
                 status = self.market_clock.get_status()
                 if status != MarketStatus.OPEN:
@@ -200,18 +229,13 @@ class AutoPilot:
                 
                 # 3. Active State
                 self.state = AutoPilotState.SCANNING
-                
-                # 4. Fetch Data
-                if not self.rate_limiter.acquire('binance', wait=True):
-                    time.sleep(10)
-                    continue
                     
                 # Mock data fetch for now if exchange fails or no keys
                 try:
                     data = self.exchange.fetch_ohlcv(self.symbol, self.timeframe, limit=100)
                 except Exception as e:
                     logger.error(f"Fetch failed: {e}")
-                    self.healer.attempt_recovery()
+                    self.shs.attempt_recovery()
                     continue
 
                 if not data:
@@ -315,16 +339,23 @@ class AutoPilot:
             
             if pnl < 0:
                 self.guards.record_loss()
+                # NQA A19: Three Wrong Signals Flag
+                if not self.guards.check_three_wrong_signals(self.guards.consecutive_losses):
+                    self.state = AutoPilotState.SHUTDOWN
+                    self.notifier.send(NotificationType.ERROR, "HARD STOP", "3 Consecutive Losses. Shutting down for Retrain.")
+                    self.stop()
             else:
                 self.guards.record_win()
                 
             self.current_position = None
             
-            # Daily Loss Limit
-            if self.daily_pnl < -self.config['trading']['initial_capital'] * self.config['risk']['max_daily_loss']:
-                logger.warning("Daily Loss Limit Hit!")
-                self.scb.trigger("Daily loss limit exceeded")
-                self.notifier.send(NotificationType.ERROR, "Daily Loss Limit", "Trading halted for the day.")
+            # Daily Loss Limit (NQA A19: 0.8%)
+            if not self.guards.check_hard_stop(self.config['trading']['initial_capital'] + self.daily_pnl, 
+                                             self.config['trading']['initial_capital'], 
+                                             self.daily_pnl):
+                self.state = AutoPilotState.SHUTDOWN
+                self.notifier.send(NotificationType.ERROR, "HARD STOP", "Daily Loss Limit Hit. Shutting down.")
+                self.stop()
 
     def _heartbeat(self):
         """Update heartbeat file for external monitoring."""

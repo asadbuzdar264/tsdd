@@ -50,3 +50,44 @@ class SafetyGuards:
     def record_win(self):
         """Reset loss counter."""
         self.consecutive_losses = 0
+
+    def check_lag(self, latency_ms: float) -> bool:
+        """
+        NQA A18: Lag & Delay Triggers (PA Optimized).
+        Halt if system latency > 500ms (PA Constraint).
+        """
+        if latency_ms > 500.0:
+            logger.critical(f"LAG_TRIGGER: System Latency {latency_ms:.2f}ms > 500ms. HALTING.")
+            return False
+        return True
+
+    def check_hard_stop(self, current_balance: float, initial_balance: float, 
+                       daily_pnl: float) -> bool:
+        """
+        NQA A19: Hard Stop Triggers.
+        Enforce Max Daily Loss and Max Drawdown.
+        """
+        # 1. Max Daily Loss (0.8% Capital)
+        max_daily_loss_pct = 0.008 # 0.8%
+        if daily_pnl < -(initial_balance * max_daily_loss_pct):
+            logger.critical(f"HARD_STOP: Max Daily Loss Hit ({daily_pnl:.2f} < -{max_daily_loss_pct:.1%}). HALTING.")
+            return False
+            
+        # 2. Max Drawdown (e.g. 10% from peak)
+        max_drawdown_pct = 0.10
+        drawdown = (initial_balance - current_balance) / initial_balance
+        if drawdown > max_drawdown_pct:
+            logger.critical(f"HARD_STOP: Max Drawdown Hit ({drawdown:.2%}). HALTING.")
+            return False
+            
+        return True
+
+    def check_three_wrong_signals(self, consecutive_losses: int) -> bool:
+        """
+        NQA A19: Three Wrong Signals Flag.
+        Triggers AI Retrain and Shutdown if 3 consecutive losses occur.
+        """
+        if consecutive_losses >= 3:
+            logger.critical("HARD_STOP: 3 Consecutive Losses (Three Wrong Signals). HALTING for Retrain.")
+            return False
+        return True
